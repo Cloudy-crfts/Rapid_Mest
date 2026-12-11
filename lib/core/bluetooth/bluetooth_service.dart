@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'ble_service.dart';
@@ -112,6 +113,11 @@ class BluetoothService {
   bool _isInitialized = false;
   bool get isInitialized => _isInitialized;
 
+  // Fires once when the adapter becomes ready, then unsubscribes - used to
+  // start the native layer reactively instead of blocking startup with a
+  // retry loop.
+  StreamSubscription<BluetoothAdapterState>? _adapterReadySubscription;
+
   // Connections that completed the app-level handshake
   final Set<String> _establishedConnections = {};
 
@@ -204,15 +210,18 @@ class BluetoothService {
         // Not fatal - we can work with just BLE
       }
 
-      // Start the native layer: RFCOMM server + BLE advertising.
-      // Retry briefly in case the adapter is still turning on.
-      var nativeStarted = await NativeConnectionService.instance.start();
-      for (var attempt = 0; !nativeStarted && attempt < 3; attempt++) {
-        await Future<void>.delayed(const Duration(milliseconds: 1500));
-        nativeStarted = await NativeConnectionService.instance.start();
-      }
+      // Start the native layer (RFCOMM server + BLE advertising) only when
+      // the adapter is actually on. The old code retried in a blocking loop
+      // for up to ~6 s even while the adapter was still off; now a failed
+      // start hands over to a listener that starts the native layer the
+      // moment Bluetooth finishes turning on - no wasted retries, no
+      // system dialog storms.
+      final nativeStarted = await NativeConnectionService.instance.start();
       if (!nativeStarted) {
-        AppLogger.warn('Native Bluetooth layer not running (is Bluetooth on?)', 'BT');
+        AppLogger.info(
+            'Adapter not ready - native layer will start once Bluetooth is on',
+            'BT');
+        _startNativeWhenAdapterReady();
       }
 
       _isInitialized = true;
@@ -227,6 +236,24 @@ class BluetoothService {
   }
 
   // ==================== SCANNING ====================
+
+  /// Start the native layer as soon as the Bluetooth adapter is on.
+  ///
+  /// Single-shot: subscribes, waits for the 'on' state, starts the native
+  /// layer, then unsubscribes. No-op if the native layer already started.
+  void _startNativeWhenAdapterReady() {
+    _adapterReadySubscription ??= FlutterBluePlus.adapterState.listen((state) async {
+      if (state != BluetoothAdapterState.on) return;
+      await _adapterReadySubscription?.cancel();
+      _adapterReadySubscription = null;
+      final ok = await NativeConnectionService.instance.start();
+      AppLogger.info(
+          ok
+              ? 'Native Bluetooth layer started (adapter became ready)'
+              : 'Native Bluetooth layer failed to start even with adapter on',
+          'BT');
+    });
+  }
 
   /// Start scanning for nearby devices
   Future<void> startScan({Duration? duration}) async {
@@ -909,6 +936,8 @@ class BluetoothService {
   Future<void> dispose() async {
     AppLogger.info('Disposing Bluetooth Service', 'BT');
     
+    await _adapterReadySubscription?.cancel();
+    _adapterReadySubscription = null;
     await disconnectAll();
     await NativeConnectionService.instance.stop();
     await _bleService.dispose();

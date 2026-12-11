@@ -23,6 +23,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Native Bluetooth layer for Rapid Mesh.
@@ -63,7 +64,8 @@ class RapidMeshNative(private val context: Context, private val engine: FlutterE
     private var serverSocket: BluetoothServerSocket? = null
     private var accepting = false
     private val connections = ConcurrentHashMap<Int, BluetoothSocket>()
-    private var nextConnectionId = 1
+    // Atomic: accept-loop and client-dial threads allocate ids concurrently.
+    private val nextConnectionId = AtomicInteger(1)
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartFailure(errorCode: Int) {
             emit("error", message = "advertising failed (code $errorCode)")
@@ -154,7 +156,7 @@ class RapidMeshNative(private val context: Context, private val engine: FlutterE
                 } catch (e: Exception) {
                     null
                 } ?: break
-                val id = nextConnectionId++
+                val id = nextConnectionId.incrementAndGet()
                 connections[id] = socket
                 val remote = runCatching { socket.remoteDevice }.getOrNull()
                 val name = remote?.name ?: remote?.address ?: "Device"
@@ -168,9 +170,15 @@ class RapidMeshNative(private val context: Context, private val engine: FlutterE
     private fun startAdvertising(adapter: BluetoothAdapter) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
         val advertiser: BluetoothLeAdvertiser = adapter.bluetoothLeAdvertiser ?: return
+        // BALANCED (~152.5 ms interval, MEDIUM tx power) instead of
+        // LOW_LATENCY + HIGH: continuous ~100 ms advertising at max power
+        // keeps the BT radio permanently awake, which measurably drains the
+        // battery, heats the phone and drags the whole UI (frame drops even
+        // outside the app). Discovery is unaffected - peers scan filtered by
+        // our service UUID and typically find us within a few hundred ms.
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
+            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(true)
             .build()
         val data = AdvertiseData.Builder()
@@ -192,7 +200,7 @@ class RapidMeshNative(private val context: Context, private val engine: FlutterE
                     device.createRfcommSocketToServiceRecord(UUID.fromString(SERVICE_UUID))
                 }
                 socket.connect()
-                val id = nextConnectionId++
+                val id = nextConnectionId.incrementAndGet()
                 connections[id] = socket
                 emit("connected", id = id, address = address)
                 startReadLoop(id, socket)
@@ -207,7 +215,15 @@ class RapidMeshNative(private val context: Context, private val engine: FlutterE
             try {
                 val input: InputStream = socket.inputStream
                 val buffer = ByteArray(4096)
-                while (accepting && socket.isConnected) {
+                // Per-connection lifecycle only - NOT the server's 'accepting'
+                // flag. Gating this loop on 'accepting' silently killed the
+                // incoming-data path of every OUTGOING (client-dialed)
+                // connection whenever the RFCOMM server was not running,
+                // because the loop evaluated 'accepting == false' on its very
+                // first check, emitted 'disconnected' and dropped the socket.
+                // Closing the socket (remote side or stop()) unblocks read()
+                // with an exception, which ends the loop below.
+                while (socket.isConnected) {
                     val read = input.read(buffer)
                     if (read <= 0) break
                     emit("data", id = id, bytes = buffer.copyOf(read))
