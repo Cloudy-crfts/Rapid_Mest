@@ -12,9 +12,12 @@
         <!-- Text Colors -->
         <item name="android:textColorPrimary">#FFFFFF</item>
         <item name="android:textColorSecondary">#B3B3B3</item>
-        
-        <!-- Remove splash screen -->
-        <item name="android:windowDisablePreview">true</item>
+
+        <!-- windowDisablePreview was removed: it blanked the launch window,
+             so the app showed a solid black screen from process start until
+             Flutter's first frame. The launch theme (windowBackground /
+             splash_background) now renders instantly while the engine boots,
+             and the Flutter Splash takes over seamlessly. -->
     </style>
 
     <!-- Splash Screen Theme -->

@@ -130,14 +130,13 @@ class BleService {
       
       _setState(BleServiceState.initializing);
       
-      // Check adapter state
-      final adapterState = await FlutterBluePlus.adapterState.first;
-      if (adapterState != BluetoothAdapterState.on) {
-        AppLogger.warn('Bluetooth adapter not on: $adapterState', 'BLE');
-        // Request the adapter to turn on
-        await FlutterBluePlus.turnOn();
-        AppLogger.info('Bluetooth turn-on request sent', 'BLE');
-      }
+      // NOTE: FlutterBluePlus.turnOn() is intentionally NOT called here.
+      // It pops the system "Turn on Bluetooth?" dialog, and because service
+      // init used to run before the first frame, that dialog blocked app
+      // startup entirely. Enabling the adapter is owned by the app bootstrap
+      // (single batched dialog on the splash screen). If the adapter is
+      // still off we start in a degraded state; scans/connects fail
+      // gracefully and we react to adapter state changes below.
       
       // Listen to adapter state changes
       _adapterStateSubscription = FlutterBluePlus.adapterState.listen(_onAdapterStateChanged);

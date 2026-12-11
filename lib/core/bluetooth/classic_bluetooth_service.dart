@@ -57,14 +57,17 @@ class ClassicBluetoothService {
       
       _bluetoothSerial = FlutterBluetoothSerial.instance;
       
-      // Check if Bluetooth is available and enabled
-      bool? isEnabled = await _bluetoothSerial?.isEnabled;
-      if (isEnabled == null || !isEnabled) {
-        // Try to enable
-        bool? enabled = await _bluetoothSerial?.requestEnable();
-        if (enabled != true) {
-          throw Exception('Classic Bluetooth not available or could not be enabled');
-        }
+      // NOTE: requestEnable() (the blocking "Turn on Bluetooth?" system
+      // dialog) is intentionally NOT called here. During startup it stacked
+      // a second system dialog on top of the permission prompts and froze
+      // the app before the first frame. Adapter power is owned by the app
+      // bootstrap. If Bluetooth is off we still finish initialization;
+      // RFCOMM attempts simply fail gracefully until the adapter is on.
+      final isEnabled = await _bluetoothSerial?.isEnabled;
+      if (isEnabled != true) {
+        AppLogger.warn(
+            'Bluetooth adapter off - Classic transport inactive until enabled',
+            'ClassicBT');
       }
       
       // Check if device supports Classic Bluetooth
