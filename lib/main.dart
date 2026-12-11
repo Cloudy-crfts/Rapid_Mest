@@ -14,26 +14,15 @@ import 'services/profile_service.dart';
 /// anywhere in the app, even when no screen is actively listening.
 final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
-void main() async {
-  // Ensure Flutter bindings are initialized
-  WidgetsFlutterBinding.ensureInitialized();
-
-  // Request the Bluetooth permissions the app needs at runtime
-  await _requestBluetoothPermissions();
-
-  // Initialize database
-  await AppDatabase.instance.database;
-
-  // Load the user's profile (display name + avatar) before the handshake
-  // needs it.
-  await ProfileService.instance.load();
-
-  // Initialize Bluetooth service (starts RFCOMM server + BLE advertising)
-  await BluetoothService.instance.initialize();
-
-  // Show the Accept/Reject dialog when another phone requests a connection
-  _setupConnectionRequestListener();
-
+void main() {
+  // STARTUP FIX: never block the first frame on permissions, database or
+  // Bluetooth initialization. Previously everything was awaited here BEFORE
+  // runApp(), so a pending permission dialog, a system "enable Bluetooth?"
+  // prompt, a turned-off adapter or the ~4.5s native retry loop left users
+  // staring at a black screen ("I open it and nothing happens").
+  //
+  // The app now paints the splash immediately; BootstrapScreen runs every
+  // startup step asynchronously with visible progress and never gets stuck.
   runApp(const RapidMeshApp());
 }
 
@@ -225,17 +214,17 @@ class RapidMeshApp extends StatelessWidget {
         
         // SnackBar Theme
         snackBarTheme: SnackBarThemeData(
-          backgroundColor: const Color(0xFF2D2D2D),
+          backgroundColor: Color(0xFF2D2D2D),
           contentTextStyle: const TextStyle(color: Color(0xFFFFFFFF)),
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         ),
         
         // Scaffold Background Color
-        scaffoldBackgroundColor: const Color(0xFF121212),
+        scaffoldBackgroundColor: Color(0xFF121212),
       ),
       
-      home: const HomeScreen(),
+      home: const BootstrapScreen(),
       
       // Named routes used by the UI
       routes: {
@@ -252,6 +241,240 @@ class RapidMeshApp extends StatelessWidget {
           return ChatScreen(deviceName: (args as String?) ?? 'Device');
         },
       },
+    );
+  }
+}
+
+/// Splash / bootstrap screen.
+///
+/// Runs every startup step (permissions, database, profile, Bluetooth) AFTER
+/// the first frame is on screen, with visible progress. On failure it shows
+/// a readable error with Retry / Continue instead of hanging on a black
+/// screen. Bluetooth being off is NOT fatal: the native layer
+/// (RapidMeshNative.kt) now restarts itself when the adapter turns on.
+class BootstrapScreen extends StatefulWidget {
+  const BootstrapScreen({super.key});
+
+  @override
+  State<BootstrapScreen> createState() => _BootstrapScreenState();
+}
+
+class _BootstrapScreenState extends State<BootstrapScreen> {
+  String _status = 'Starting…';
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Run after the first frame so the splash is painted immediately.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _bootstrap());
+  }
+
+  Future<void> _bootstrap() async {
+    if (!mounted) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _status = 'Requesting permissions…';
+    });
+
+    try {
+      // 1. Runtime permissions (the "nearby devices" prompts on Android 12+).
+      await _requestBluetoothPermissions();
+
+      // 2. Local database + user profile.
+      if (!mounted) return;
+      setState(() => _status = 'Preparing your profile…');
+      await AppDatabase.instance.database;
+      await ProfileService.instance.load();
+
+      // 3. Bluetooth: RFCOMM server + BLE advertising.
+      //    Non-fatal on failure: if the adapter is off or a permission was
+      //    denied the app still opens, and the native layer restarts itself
+      //    the moment Bluetooth is turned on (adapter-state listener).
+      if (!mounted) return;
+      setState(() => _status = 'Starting Bluetooth…');
+      await BluetoothService.instance.initialize();
+
+      // 4. Global Accept/Reject dialogs for incoming connections.
+      _setupConnectionRequestListener();
+
+      _goHome();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = e.toString();
+        });
+      }
+    }
+  }
+
+  void _goHome() {
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const HomeScreen()),
+    );
+  }
+
+  void _continueAnyway() {
+    // Wire the listener even when startup failed: events only flow once
+    // Bluetooth comes up, and the native layer auto-starts when the
+    // adapter is switched on.
+    _setupConnectionRequestListener();
+    _goHome();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const primary = Color(0xFF7B68EE);
+    const secondary = Color(0xFF9370DB);
+    const background = Color(0xFF121212);
+    const surface = Color(0xFF1E1E1E);
+
+    return Scaffold(
+      backgroundColor: background,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(32),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                // Logo
+                Container(
+                  width: 84,
+                  height: 84,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      colors: [primary, secondary],
+                    ),
+                    borderRadius: BorderRadius.circular(22),
+                  ),
+                  child: const Icon(
+                    Icons.hub_rounded,
+                    color: Colors.white,
+                    size: 44,
+                  ),
+                ),
+                const SizedBox(height: 24),
+
+                // App name
+                Text(
+                  'Rapid Mesh',
+                  style: TextStyle(
+                    fontSize: 28,
+                    fontWeight: FontWeight.w700,
+                    foreground: Paint()
+                      ..shader = const LinearGradient(
+                        colors: [primary, secondary],
+                      ).createShader(const Rect.fromLTWH(0, 0, 180, 40)),
+                  ),
+                ),
+                const SizedBox(height: 48),
+
+                if (_error == null) ...[
+                  const SizedBox(
+                    width: 28,
+                    height: 28,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 3,
+                      valueColor: AlwaysStoppedAnimation(primary),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Text(
+                    _status,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      color: Color(0xFFAAAAAA),
+                      fontSize: 14,
+                    ),
+                  ),
+                ] else ...[
+                  // Readable failure instead of a dead black screen.
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      color: surface,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: const Color(0xFF3D3D3D)),
+                    ),
+                    child: Column(
+                      children: [
+                        const Icon(
+                          Icons.warning_amber_rounded,
+                          color: Color(0xFFFF5252),
+                          size: 36,
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          'Startup problem',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '$_error\n\nBluetooth may be off or a permission was '
+                          'denied. Retry, or continue and turn Bluetooth on '
+                          'later - the app recovers automatically.',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Color(0xFFAAAAAA),
+                            fontSize: 13,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: _busy ? null : _continueAnyway,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: primary,
+                            side: const BorderSide(color: Color(0xFF3D3D3D)),
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                          ),
+                          child: const Text('Continue'),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: _busy ? null : _bootstrap,
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: primary,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                          ),
+                          child: _busy
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: Colors.white,
+                                  ),
+                                )
+                              : const Text('Retry'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
