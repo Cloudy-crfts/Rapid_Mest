@@ -269,7 +269,7 @@ class BluetoothService {
 
   // ==================== CONNECTION MANAGEMENT ====================
 
-  /// Send a connection request to a discovered Rapid mesh device.
+  /// Send a connection request to a discovered Rapid Mesh device.
   ///
   /// Dials the device over RFCOMM using the Rapid Mesh service UUID.
   /// If the dial succeeds a handshake is sent; the connection only counts
